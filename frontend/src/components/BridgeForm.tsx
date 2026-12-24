@@ -14,6 +14,7 @@ import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
+import { wakeBackend } from '../lib/wakeBackend';
 import NetworkMismatchBanner from './NetworkMismatchBanner';
 import OrderRecoveryBanner from './OrderRecoveryBanner';
 import {
@@ -185,9 +186,16 @@ const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
 export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const { status: backendStatus, retry: refreshBackendStatus } = useBackendStatus();
-  const backendReady = backendStatus === 'reachable';
-  const backendLoading = backendStatus === 'checking';
+  const backendState = useBackendStatus() as any;
+  const backendStatus = backendState.status;
+  const backendLoading = Boolean(
+    backendState.isLoading ??
+    (backendState.loading ?? (backendStatus === 'loading' || backendStatus === 'checking')),
+  );
+  const backendReady = Boolean(
+    backendState.isReady ?? (backendStatus === 'ready' || backendStatus === 'reachable'),
+  );
+  const refreshBackendStatus = backendState.refresh ?? backendState.retry ?? (() => {});
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -1294,6 +1302,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
       if (backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
+    if (backendStatus === 'slow') return 'Coordinator is responding slowly';
     return null;
   }, [backendLoading, backendReady, backendStatus]);
 
@@ -1302,7 +1311,9 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     wakeInFlightRef.current = true;
     setIsWakingBackend(true);
     try {
-      // Wake must only re-check health; it must never post an order.
+      // Wake must only re-check health; it must never post an order. A failed
+      // wake request still needs to update the banner via the health probe.
+      await wakeBackend().catch(() => {});
       await refreshBackendStatus();
     } catch (err) {
       console.warn('wakeBackend failed:', err);
@@ -1461,7 +1472,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
               >
                 <RefreshCw className={`h-4 w-4 ${isLoadingRate ? 'animate-spin' : ''}`} />
               </button>
-              <button type="button" aria-label="Settings" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Bridge settings">
+              <button type="button" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Bridge settings" aria-label="Bridge settings">
                 <Settings2 className="h-4 w-4" />
               </button>
             </div>
@@ -1585,6 +1596,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
                   </span>
                   {quoteFreshness === 'fresh' && priceSource && priceSource !== 'fallback' && (
                     <span
+                      data-testid="price-freshness"
                       className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-emerald-300"
                       title={priceSource === 'cache' ? 'Served from 60s server-side cache' : 'Fresh from CoinGecko'}
                     >
@@ -1594,6 +1606,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
                   )}
                   {priceSource === 'fallback' && (
                     <span
+                      data-testid="price-freshness"
                       className="text-[10px] uppercase tracking-wide text-indigo-200"
                       title="The relayer price feed is unreachable; this is a hardcoded estimate."
                     >
@@ -1617,7 +1630,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
                     Updating...
                   </div>
                 ) : (
-                  <div className="text-xs text-slate-400">
+                  <div className="text-xs text-slate-400" data-testid="price-updated">
                     {rateLastUpdated && `${quoteExpired ? 'Expired' : 'Updated'} ${rateLastUpdated.toLocaleTimeString()}`}
                   </div>
                 )}
@@ -1736,10 +1749,10 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
                   ? (backendLoading ? 'Checking coordinator...' : 'Coordinator not ready')
                 : isBlocked
                   ? 'Network Mismatch'
-                  : quoteExpired
-                    ? 'Quote Expired'
-                    : isSubmitting
-                      ? statusMessage || 'Processing...'
+                  : isSubmitting
+                    ? statusMessage || 'Processing...'
+                    : quoteExpired
+                      ? 'Quote Expired'
                       : 'Bridge'
             }
           </button>

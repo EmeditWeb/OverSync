@@ -15,6 +15,9 @@ vi.mock('@stellar/stellar-sdk', () => ({
 
 vi.mock('../config/networks', () => ({
   isTestnet: vi.fn(() => true),
+  isMainnetEnabled: vi.fn(() => false),
+  STELLAR_MAINNET_PASSPHRASE: 'Public Global Stellar Network ; September 2015',
+  STELLAR_TESTNET_PASSPHRASE: 'Test SDF Network ; September 2015',
   getCurrentNetwork: vi.fn(() => ({
     ethereum: {
       id: 11155111,
