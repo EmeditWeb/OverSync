@@ -135,6 +135,28 @@ describe('useRouteQuote', () => {
     expect(result.current.active.quote?.xlmPerEth).toBe(10_000);
   });
 
+  test('keeps a new quote fresh when the browser clock is two minutes ahead of the relayer', async () => {
+    const relayerTime = 10_000;
+    const browserTime = relayerTime + 2 * 60_000;
+    const fetchImpl = vi.fn(async () =>
+      priceResponse({ xlmPerEth: 10_000, fetchedAt: relayerTime }),
+    ) as unknown as typeof fetch;
+
+    const { result } = renderHook(() =>
+      useRouteQuote({
+        route: 'eth_to_xlm',
+        amount: '1',
+        apiBaseUrl: '',
+        fetchImpl,
+        now: () => browserTime,
+      }),
+    );
+
+    await waitFor(() => expect(result.current.freshness).toBe('fresh'));
+    expect(result.current.active.observedAt).toBe(browserTime);
+    expect(result.current.active.quote?.xlmPerEth).toBe(10_000);
+  });
+
   test('aborts the in-flight request and cleans up on unmount', async () => {
     let aborted = false;
     const fetchImpl = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {

@@ -91,7 +91,7 @@ export default function OrderStaleBanner({
       <div>
         <div className="font-semibold text-amber-200">Order is stale or expired</div>
         <div className="text-xs text-amber-200/90">
-          This order has expired on the coordinator or its timelock has passed. Claim and refund actions are disabled.
+          This order has expired or been marked stale by the coordinator. Claim and refund actions are disabled.
         </div>
       </div>
     </div>

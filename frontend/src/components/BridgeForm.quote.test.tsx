@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { QUOTE_TTL_MS } from '../lib/quoteFreshness';
 import BridgeForm from './BridgeForm';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 
@@ -88,6 +89,7 @@ describe('BridgeForm quote freshness', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
     useBackendStatusMock.mockReturnValue({
       status: 'reachable',
       isReady: true,
@@ -104,13 +106,19 @@ describe('BridgeForm quote freshness', () => {
     });
   });
 
-  const renderForm = () =>
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  const renderForm = (initialOrderId?: string) =>
     render(
       <BridgeForm
         ethAddress="0x1234567890123456789012345678901234567890"
         stellarAddress="GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         signStellarTransaction={vi.fn().mockResolvedValue('')}
         networkState={testnetState}
+        initialOrderId={initialOrderId}
       />,
     );
 
@@ -139,15 +147,14 @@ describe('BridgeForm quote freshness', () => {
   });
 
   test('marks expired quotes clearly and keeps the amount usable for retry', async () => {
-    const staleObservedAt = Date.now() - 70_000;
+    let browserNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => browserNow);
     let priceCalls = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/prices')) {
         priceCalls += 1;
-        return priceResponse({
-          fetchedAt: priceCalls === 1 ? staleObservedAt : Date.now(),
-        });
+        return priceResponse({ fetchedAt: browserNow });
       }
       return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
     });
@@ -156,7 +163,15 @@ describe('BridgeForm quote freshness', () => {
     const input = screen.getByPlaceholderText('0.0');
     await userEvent.type(input, '1');
 
-    await waitFor(() => expect(screen.getByText(/Quote expired\. The estimate/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /Refresh quote/i })).toBeEnabled());
+    expect(screen.queryByText(/Quote expired\. The estimate/i)).not.toBeInTheDocument();
+
+    browserNow += QUOTE_TTL_MS + 1;
+
+    await waitFor(
+      () => expect(screen.getByText(/Quote expired\. The estimate/i)).toBeInTheDocument(),
+      { timeout: 3_000 },
+    );
     // The form state stays usable.
     expect(input).toHaveValue('1');
     expect(screen.getByRole('button', { name: /Quote Expired/i })).toBeDisabled();
@@ -168,6 +183,73 @@ describe('BridgeForm quote freshness', () => {
     await waitFor(() => expect(priceCalls).toBe(2));
     await waitFor(() => expect(screen.queryByText(/Quote expired\. The estimate/i)).not.toBeInTheDocument());
     expect(input).toHaveValue('1');
+    expect(screen.getByRole('button', { name: 'Bridge' })).toBeEnabled();
+  });
+
+  test('keeps a new quote fresh when the browser clock is two minutes ahead', async () => {
+    const browserNow = 1_700_000_000_000 + 2 * 60_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => browserNow);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/prices')) {
+        // The relayer clock is two minutes behind the browser clock.
+        return priceResponse({ fetchedAt: browserNow - 2 * 60_000 });
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
+    });
+
+    renderForm();
+    await userEvent.type(screen.getByPlaceholderText('0.0'), '1');
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Refresh quote/i })).toBeEnabled());
+    expect(screen.queryByText(/Quote expired\. The estimate/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Bridge' })).toBeEnabled();
+  });
+
+  test('keeps Refund and New Bridge enabled for a restored order with a past timelock', async () => {
+    const pastTimelock = Math.floor(Date.now() / 1_000) - 3_600;
+    const restoredOrder = {
+      id: 'order-restored',
+      direction: 'eth_to_xlm',
+      status: 'src_locked',
+      hashlock: `0x${'1'.repeat(64)}`,
+      src: {
+        chain: 'ethereum',
+        address: '0x1234567890123456789012345678901234567890',
+        asset: 'ETH',
+        amount: '1000000000000000000',
+        orderId: '1',
+        lockTx: `0x${'3'.repeat(64)}`,
+        lockBlock: 1,
+        timelock: pastTimelock,
+      },
+      dst: {
+        chain: 'stellar',
+        address: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890',
+        asset: 'XLM',
+        amount: '100000000',
+        timelock: null,
+      },
+      createdAt: (pastTimelock - 60) * 1_000,
+      updatedAt: Date.now() - 1_000,
+      networkMode: 'testnet',
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/orders/order-restored')) {
+        return { ok: true, status: 200, json: async () => restoredOrder } as unknown as Response;
+      }
+      if (url.includes('/api/prices')) return priceResponse();
+      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
+    });
+
+    renderForm('order-restored');
+
+    const refundButton = await screen.findByRole('button', { name: 'Refund order' });
+    expect(refundButton).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'New Bridge' })).toBeEnabled();
+    expect(screen.queryByText(/Order is stale or expired/i)).not.toBeInTheDocument();
   });
 
   test('shows an accessible retry control when the price feed fails', async () => {

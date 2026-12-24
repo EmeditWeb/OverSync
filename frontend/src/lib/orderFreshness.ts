@@ -153,6 +153,32 @@ export interface OrderFreshnessOptions {
   signal?: AbortSignal;
 }
 
+function toEpochMs(value: number | null | undefined): number | null {
+  if (!value || value <= 0) return null;
+  return value > 1e11 ? value : value * 1_000;
+}
+
+/**
+ * Returns true once the source or destination timelock has passed.
+ *
+ * Timelock expiry is separate from staleness: for an HTLC it is the moment a
+ * refund becomes possible, so it must not disable Refund or New Bridge.
+ */
+export function isOrderTimelockPassed(
+  order: RecoveredOrder | null | undefined,
+  options?: OrderFreshnessOptions,
+): boolean {
+  if (!order) return false;
+
+  const now = options?.now ?? Date.now();
+  const timelocks = [order.src?.timelock, order.dst?.timelock];
+
+  return timelocks.some((timelock) => {
+    const timelockMs = toEpochMs(timelock);
+    return timelockMs !== null && now >= timelockMs;
+  });
+}
+
 /**
  * Checks whether an order is stale.
  *
@@ -160,8 +186,10 @@ export interface OrderFreshnessOptions {
  * 1. It explicitly carries `isStale = true` or `stale = true`.
  * 2. The coordinator has marked its status as 'expired'.
  * 3. The coordinator has marked its status as 'failed'.
- * 4. Its timelock has passed and the order has not reached terminal 'completed'.
- * 5. It has exceeded maxAgeMs without being updated.
+ * 4. It has exceeded maxAgeMs without being updated.
+ *
+ * Timelock expiry is deliberately not staleness; use isOrderTimelockPassed
+ * to check whether a refund is now possible.
  */
 export function isOrderStale(
   order: RecoveredOrder | null | undefined,
@@ -186,27 +214,10 @@ export function isOrderStale(
 
   const now = options?.now ?? Date.now();
 
-  // Check timelock expiration on source or destination leg
-  const srcTimelock = order.src?.timelock;
-  if (srcTimelock && srcTimelock > 0) {
-    const srcTimelockMs = srcTimelock > 1e11 ? srcTimelock : srcTimelock * 1000;
-    if (now >= srcTimelockMs && order.status !== 'completed') {
-      return true;
-    }
-  }
-
-  const dstTimelock = order.dst?.timelock;
-  if (dstTimelock && dstTimelock > 0) {
-    const dstTimelockMs = dstTimelock > 1e11 ? dstTimelock : dstTimelock * 1000;
-    if (now >= dstTimelockMs && order.status !== 'completed') {
-      return true;
-    }
-  }
-
   // Check optional age limit if provided
   if (options?.maxAgeMs && order.updatedAt) {
-    const updatedAtMs = order.updatedAt > 1e11 ? order.updatedAt : order.updatedAt * 1000;
-    if (now - updatedAtMs > options.maxAgeMs) {
+    const updatedAtMs = toEpochMs(order.updatedAt);
+    if (updatedAtMs !== null && now - updatedAtMs > options.maxAgeMs) {
       return true;
     }
   }

@@ -5,7 +5,7 @@
  *
  * Every route (ETH → XLM and XLM → ETH) keeps its own:
  *   • request identity  – requestId + route + amount that produced the request
- *   • observation time  – when the relayer observed the price (fetchedAt)
+ *   • observation time  – when the browser received the price
  *   • freshness          – derived from observation time and the current clock
  *
  * Responses are accepted only when they match the active route's latest
@@ -43,7 +43,7 @@ export interface RouteQuoteState {
   request: QuoteRequestIdentity | null;
   status: QuoteStatus;
   quote: PriceQuote | null;
-  /** Unix epoch milliseconds when the price was observed. */
+  /** Unix epoch milliseconds when the browser received the price. */
   observedAt: number | null;
   error: string | null;
 }

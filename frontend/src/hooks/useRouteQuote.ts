@@ -31,21 +31,6 @@ export interface UseRouteQuoteResult {
   refresh: () => void;
 }
 
-function parseObservedAt(value: unknown, fallback: number): number {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value;
-  }
-  if (typeof value === 'string') {
-    const asDate = Date.parse(value);
-    if (Number.isFinite(asDate)) return asDate;
-    const asNumber = Number(value);
-    if (Number.isFinite(asNumber) && asNumber > 0) {
-      return asNumber < 1e12 ? asNumber * 1_000 : asNumber;
-    }
-  }
-  return fallback;
-}
-
 function parsePriceSource(value: unknown): PriceQuote['source'] {
   if (value === 'cache' || value === 'fallback' || value === 'coingecko') {
     return value;
@@ -136,8 +121,11 @@ export function useRouteQuote({
 
         if (controller.signal.aborted) return;
 
+        // Measure quote age from the local receive time. The relayer's
+        // fetchedAt uses the server clock, which can differ from the browser
+        // clock by more than the quote TTL.
         const receivedAt = nowFnRef.current();
-        const observedAt = parseObservedAt(body?.fetchedAt, receivedAt);
+        const observedAt = receivedAt;
         const quote: PriceQuote = {
           xlmPerEth,
           ethUsd,

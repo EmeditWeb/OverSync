@@ -7,8 +7,10 @@ React + Vite dApp for the OverSync bridge.
 `BridgeForm` reads relayer prices through `useRouteQuote`
 (`src/hooks/useRouteQuote.ts`). Each route (`eth_to_xlm` and `xlm_to_eth`)
 keeps its own request identity (`requestId`, `route`, `amount`), observation
-time (`observedAt`, taken from the relayer's `fetchedAt`) and freshness
-(`fresh`, `expired`, `missing`).
+time (`observedAt`, the local time the browser received the response) and
+freshness (`fresh`, `expired`, `missing`). Quote age uses the local receive
+time, so a browser clock that runs ahead of the relayer cannot expire a new
+quote on arrival.
 
 Rules enforced by the pure reducer in `src/lib/quoteFreshness.ts`:
 
