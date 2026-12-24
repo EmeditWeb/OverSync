@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useRouteQuote } from '../hooks/useRouteQuote';
+import { QUOTE_TTL_MS } from '../lib/quoteFreshness';
 import { 
   Horizon, 
   Asset, 
@@ -12,15 +14,10 @@ import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
-import { wakeBackend } from '../lib/wakeBackend';
 import NetworkMismatchBanner from './NetworkMismatchBanner';
-import OrderStaleBanner from './OrderStaleBanner';
-import RefundDialog from '../features/refund/RefundDialog';
-import type { Address } from 'viem';
+import OrderRecoveryBanner from './OrderRecoveryBanner';
 import {
   getActiveOrderId,
-  setActiveOrderId,
-  clearActiveOrderId,
   getActiveOrder,
   setActiveOrder,
   clearActiveOrder,
@@ -28,8 +25,9 @@ import {
   type RecoveredOrder,
 } from '../lib/orderRecovery';
 import { isOrderStale, checkOrderFreshness } from '../lib/orderFreshness';
-import { useRouteQuote } from '../hooks/useRouteQuote';
-import { QUOTE_TTL_MS } from '../lib/quoteFreshness';
+import RefundDialog from '../features/refund/RefundDialog';
+import type { Address } from 'viem';
+
 
 // Web3 imports for contract interaction
 declare global {
@@ -51,30 +49,6 @@ export interface BridgeFormProps {
   onClaim?: (order: RecoveredOrder) => Promise<void>;
   onRefund?: (order: RecoveredOrder) => Promise<void>;
 }
-
-const SAFE_NETWORK_STATE: NetworkModeState = {
-  mode: 'testnet',
-  requestedMode: 'testnet',
-  expectedEthChainIdHex: '0xaa36a7',
-  expectedStellarPassphrase: 'Test SDF Network ; September 2015',
-  metamaskChainId: null,
-  metamaskConnected: false,
-  metamaskMatches: true,
-  freighterNetworkPassphrase: null,
-  freighterConnected: false,
-  freighterMatches: true,
-  hasAnyMismatch: false,
-  guard: {
-    mode: 'testnet',
-    isMainnetEnabled: false,
-    status: 'testnet',
-    reason: 'Testnet mode is active. Only Sepolia and Stellar Testnet operations are supported.',
-    disableUiActions: false,
-  },
-  setMode: async () => ({ ok: true }),
-  syncWalletsToAppMode: async () => ({ ok: true }),
-  refreshWalletNetworks: () => {},
-};
 
   // Fixed token information
 const ETH_TOKEN = {
@@ -206,29 +180,14 @@ const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
   : import.meta.env.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
+
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
-export default function BridgeForm({
-  ethAddress,
-  stellarAddress,
-  signStellarTransaction,
-  networkState: propNetworkState,
-  initialOrderId,
-  onClaim,
-  onRefund,
-}: BridgeFormProps) {
-  const networkState = propNetworkState ?? SAFE_NETWORK_STATE;
+export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const backendState = useBackendStatus() as any;
-  const backendStatus = backendState.status;
-  const backendLoading = Boolean(
-    backendState.isLoading ??
-    (backendState.loading ?? (backendStatus === 'loading' || backendStatus === 'checking')),
-  );
-  const backendReady = Boolean(
-    backendState.isReady ?? (backendStatus === 'ready' || backendStatus === 'reachable'),
-  );
-  const refreshBackendStatus = backendState.refresh ?? backendState.retry ?? (() => {});
+  const { status: backendStatus, retry: refreshBackendStatus } = useBackendStatus();
+  const backendReady = backendStatus === 'reachable';
+  const backendLoading = backendStatus === 'checking';
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -286,8 +245,6 @@ export default function BridgeForm({
 
   // Unified active/restored order state
   const [order, setOrder] = useState<RecoveredOrder | null>(null);
-  const [_isOrderLoading, setIsOrderLoading] = useState(false);
-  const [_orderRecoveryError, setOrderRecoveryError] = useState<string | null>(null);
 
   // Freshness state
   const [isStale, setIsStale] = useState(false);
@@ -318,8 +275,6 @@ export default function BridgeForm({
 
     activeOrderIdRef.current = idToRestore;
     setOrderId(idToRestore);
-    setIsOrderLoading(true);
-    setOrderRecoveryError(null);
 
     // If an existing order was saved locally for this id, restore it immediately so the UI is visible
     const cachedOrder = getActiveOrder();
@@ -332,19 +287,19 @@ export default function BridgeForm({
       setIsStale(isOrderStale(cachedOrder));
     }
 
+    const controller = new AbortController();
     setIsCheckingFreshness(true);
 
-    checkOrderFreshness(idToRestore)
+    checkOrderFreshness(idToRestore, { signal: controller.signal })
       .then((result) => {
         // Late response guard: ignore response for a different or older order id
-        if (!isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
+        if (controller.signal.aborted || !isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
           return;
         }
 
         setOrder(result.order);
         setOrderId(result.order.id);
         setOrderCreated(true);
-        setActiveOrderId(result.order.id);
         setActiveOrder(result.order);
 
         if (result.order.direction) {
@@ -355,16 +310,16 @@ export default function BridgeForm({
         setFreshnessError(null);
       })
       .catch((err: any) => {
-        if (!isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
+        if (controller.signal.aborted || !isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
           return;
         }
         // Keep the restored order visible if the freshness request fails, with an explicit retry
         setFreshnessError(err?.message || 'Freshness verification failed');
       })
       .finally(() => {
-        setIsOrderLoading(false);
-        setIsCheckingFreshness(false);
+        if (!controller.signal.aborted) setIsCheckingFreshness(false);
       });
+    return () => controller.abort();
   }, [initialOrderId]);
 
   // Freshness check with explicit retry; keeps restored order visible on failure
@@ -394,14 +349,17 @@ export default function BridgeForm({
   const targetNetworkMode: 'testnet' | 'mainnet' =
     order?.networkMode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet');
 
-  const isWalletNetworkMismatch = Boolean(networkState.hasAnyMismatch);
+  const isWalletNetworkMismatch = Boolean(networkState?.hasAnyMismatch);
   const isOrderNetworkMismatch = Boolean(
-    networkState.hasAnyMismatch ||
-    (order?.networkMode && networkState.mode !== order.networkMode)
+    networkState?.hasAnyMismatch ||
+    (order?.networkMode && (networkState?.mode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet')) !== order.networkMode)
   );
 
+  const canActOnOrder = backendReady && order && !isStale && !isOrderNetworkMismatch &&
+    !isCheckingFreshness && !freshnessError && !networkState?.guard?.disableUiActions;
+
   const handleClaim = async () => {
-    if (!order || isStale || isOrderNetworkMismatch || isClaiming) return;
+    if (!canActOnOrder || isClaiming) return;
     setIsClaiming(true);
     try {
       if (onClaim) {
@@ -417,7 +375,7 @@ export default function BridgeForm({
   };
 
   const handleRefund = async () => {
-    if (!order || isStale || isOrderNetworkMismatch || isRefunding) return;
+    if (!canActOnOrder || isRefunding) return;
     setIsRefunding(true);
     try {
       if (onRefund) {
@@ -545,6 +503,7 @@ export default function BridgeForm({
     };
   }, [direction, ethAddress, stellarAddress, networkInfo.stellar.horizonUrl]);
   
+  
   // Yön değiştirme
   const handleSwapDirection = () => {
     setDirection(prev => prev === 'eth_to_xlm' ? 'xlm_to_eth' : 'eth_to_xlm');
@@ -573,11 +532,6 @@ export default function BridgeForm({
       alert('Coordinator is not ready yet. Please wait for the health check to pass.');
       return;
     }
-
-    if (quoteExpired) {
-      alert('Quote expired. Retry the quote before bridging.');
-      return;
-    }
     
     if (!window.ethereum) {
       alert('MetaMask bulunamadı! Lütfen MetaMask yükleyin.');
@@ -599,6 +553,12 @@ export default function BridgeForm({
       return;
     }
     
+    const amountBaseUnits = parseAmountToBaseUnits(amount, fromToken.decimals);
+    if (amountBaseUnits === null || amountBaseUnits === 0n) {
+      alert(`Enter a positive amount with at most ${fromToken.decimals} decimal places.`);
+      return;
+    }
+
     setIsSubmitting(true);
     setStatusMessage('Hazırlanıyor...');
     
@@ -674,11 +634,6 @@ export default function BridgeForm({
         'DIRECTION': direction
       });
       
-      const amountBaseUnits = parseAmountToBaseUnits(amount, fromToken.decimals);
-      if (amountBaseUnits === null) {
-        throw new Error('Invalid amount for the selected token');
-      }
-
       const orderRequest = {
         fromChain: direction === 'eth_to_xlm' ? 'ethereum' : 'stellar',
         toChain: direction === 'eth_to_xlm' ? 'stellar' : 'ethereum',
@@ -1323,10 +1278,8 @@ export default function BridgeForm({
     setOrder(null);
     activeOrderIdRef.current = null;
     clearActiveOrder();
-    clearActiveOrderId();
     setIsStale(false);
     setFreshnessError(null);
-    setOrderRecoveryError(null);
   };
 
   // Check if wallets are connected
@@ -1337,9 +1290,8 @@ export default function BridgeForm({
   const backendStatusLabel = useMemo(() => {
     if (backendLoading) return 'Checking coordinator...';
     if (!backendReady) {
-      const rawStatus = String(backendStatus);
-      if (rawStatus === 'down' || rawStatus === 'unavailable') return 'Coordinator is down';
-      if (rawStatus === 'not-ready' || rawStatus === 'degraded') return 'Coordinator is starting up';
+      if (backendStatus === 'unavailable') return 'Coordinator is down';
+      if (backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
     return null;
@@ -1351,7 +1303,6 @@ export default function BridgeForm({
     setIsWakingBackend(true);
     try {
       // Wake must only re-check health; it must never post an order.
-      await wakeBackend();
       await refreshBackendStatus();
     } catch (err) {
       console.warn('wakeBackend failed:', err);
@@ -1403,7 +1354,7 @@ export default function BridgeForm({
     <div className="w-full rounded-[1.25rem] p-4 swap-card-bg swap-card-border md:p-5 lg:p-6">
       {orderCreated ? (
         <div className="space-y-6 text-center">
-          {isOrderNetworkMismatch && (
+          {isOrderNetworkMismatch && networkState && (
             <div className="mb-4 text-left">
               <NetworkMismatchBanner
                 networkState={networkState}
@@ -1414,7 +1365,7 @@ export default function BridgeForm({
           )}
 
           <div className="text-left">
-            <OrderStaleBanner
+            <OrderRecoveryBanner
               order={order}
               isStale={isStale}
               freshnessError={freshnessError}
@@ -1463,7 +1414,7 @@ export default function BridgeForm({
             <button
               type="button"
               onClick={handleClaim}
-              disabled={isStale || isOrderNetworkMismatch || isClaiming}
+              disabled={!canActOnOrder || isClaiming}
               aria-label="Claim order"
               className="button-hover-scale flex-1 rounded-full py-3 font-semibold transition bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-50 border border-cyan-400/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -1472,7 +1423,7 @@ export default function BridgeForm({
             <button
               type="button"
               onClick={handleRefund}
-              disabled={isStale || isOrderNetworkMismatch || isRefunding}
+              disabled={!canActOnOrder || isRefunding}
               aria-label="Refund order"
               className="button-hover-scale flex-1 rounded-full py-3 font-semibold transition bg-amber-500/20 hover:bg-amber-500/30 text-amber-50 border border-amber-400/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -1490,7 +1441,7 @@ export default function BridgeForm({
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-3">
-          {isWalletNetworkMismatch && (
+          {isWalletNetworkMismatch && networkState && (
             <div className="mb-3">
               <NetworkMismatchBanner networkState={networkState} />
             </div>
@@ -1586,11 +1537,9 @@ export default function BridgeForm({
 
           {/* Direction Button */}
           <div className="relative z-10 -my-2 flex justify-center">
-                        <button
+            <button
               type="button"
               onClick={handleSwapDirection}
-              aria-label="Swap direction"
-              title="Swap direction"
               className="button-hover-scale rounded-full border border-cyan-200/35 bg-[#081029] p-2.5 text-cyan-50 shadow-[0_14px_38px_rgba(0,0,0,0.4),0_0_24px_rgba(0,226,255,0.12)] transition hover:border-cyan-100/55 hover:bg-[#0d1735]"
             >
               <ArrowDownUp className="h-5 w-5" />
@@ -1784,7 +1733,7 @@ export default function BridgeForm({
               : networkState?.guard?.disableUiActions
                 ? 'Mainnet Gated'
                 : backendNotReady
-                  ? (backendLoading ? 'Bridge — checking coordinator...' : 'Bridge — coordinator not ready')
+                  ? (backendLoading ? 'Checking coordinator...' : 'Coordinator not ready')
                 : isBlocked
                   ? 'Network Mismatch'
                   : quoteExpired
@@ -1797,10 +1746,10 @@ export default function BridgeForm({
         </form>
       )}
 
-      {showRefundDialog && order?.src?.orderId && ethAddress && (
+      {showRefundDialog && canActOnOrder && order.src?.orderId && ethAddress && (
         <RefundDialog
-          coordinatorOrderId={order.id}
           userAddress={ethAddress as Address}
+          coordinatorOrderId={order.id}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}
           amountWei={order.src.amount ?? '0'}
