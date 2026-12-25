@@ -1,12 +1,15 @@
 import { describe, test, expect } from 'vitest';
 import {
   classifyOrderFreshness,
+  isOrderStale,
+  isOrderTimelockPassed,
   FRESH_THRESHOLD_MS,
   PENDING_THRESHOLD_MS,
   STALE_THRESHOLD_MS,
   REFUND_SOON_WINDOW_MS,
   type OrderFreshnessInput,
 } from './orderFreshness';
+import type { RecoveredOrder } from './orderRecovery';
 
 // ─── Fixed reference point ───────────────────────────────────────────────────
 const NOW = 1_700_000_000_000; // arbitrary fixed "now" in ms
@@ -198,5 +201,50 @@ describe('hint content guardrails', () => {
       make({ updatedAt: NOW - STALE_THRESHOLD_MS * 2 })
     );
     expect(result.hint).not.toMatch(/error|fail|danger|alert/i);
+  });
+});
+
+// ─── Restored order staleness and timelock expiry ────────────────────────────
+
+describe('restored order timelock is separate from staleness', () => {
+  const makeRestoredOrder = (timelockSeconds: number): RecoveredOrder => ({
+    id: 'order-1',
+    direction: 'eth_to_xlm',
+    status: 'src_locked',
+    hashlock: `0x${'1'.repeat(64)}`,
+    src: {
+      chain: 'ethereum',
+      address: `0x${'2'.repeat(40)}`,
+      asset: 'ETH',
+      amount: '1000000000000000000',
+      orderId: '1',
+      lockTx: `0x${'3'.repeat(64)}`,
+      lockBlock: 1,
+      timelock: timelockSeconds,
+    },
+    dst: {
+      chain: 'stellar',
+      address: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890',
+      asset: 'XLM',
+      amount: '100000000',
+      timelock: null,
+    },
+    createdAt: NOW - 60_000,
+    updatedAt: NOW - 1_000,
+    networkMode: 'testnet',
+  });
+
+  test('a src_locked order with a past timelock is refundable, not stale', () => {
+    const order = makeRestoredOrder(Math.floor((NOW - 60_000) / 1_000));
+
+    expect(isOrderStale(order, { now: NOW })).toBe(false);
+    expect(isOrderTimelockPassed(order, { now: NOW })).toBe(true);
+  });
+
+  test('a src_locked order with a future timelock is not passed and not stale', () => {
+    const order = makeRestoredOrder(Math.floor((NOW + 60_000) / 1_000));
+
+    expect(isOrderStale(order, { now: NOW })).toBe(false);
+    expect(isOrderTimelockPassed(order, { now: NOW })).toBe(false);
   });
 });
